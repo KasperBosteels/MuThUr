@@ -7,8 +7,6 @@ fn home_dir() -> std::path::PathBuf {
 }
 
 fn map_root_alias_to_home(mut s: String) -> String {
-    // Map root-level "home-ish" folders to the user's HOME
-    // e.g. "/Documents" -> "/home/kasper/Documents"
     const HOME_SUBS: &[&str] = &[
         "Documents", "Downloads", "Desktop", "Pictures",
         "Music", "Videos", "Public", "Templates",
@@ -21,7 +19,7 @@ fn map_root_alias_to_home(mut s: String) -> String {
                 s = format!("{}/{}", home_dir().to_string_lossy(), sub);
                 break;
             } else if s.starts_with(&(needle.clone() + "/")) {
-                let rest = &s[needle.len() + 1..]; // skip "/Subdir/"
+                let rest = &s[needle.len() + 1..]; 
                 s = format!("{}/{}/{}", home_dir().to_string_lossy(), sub, rest);
                 break;
             }
@@ -44,7 +42,6 @@ fn ensure_cwd(cwd: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
     }
 }
 
-// Plain Command runner (no shell)
 fn run_cmd_capture(cmd: &str, args: &[&str], cwd: Option<&Path>) -> (Option<i32>, String, String) {
     use std::process::Command;
     let mut c = Command::new(cmd);
@@ -57,9 +54,7 @@ fn run_cmd_capture(cmd: &str, args: &[&str], cwd: Option<&Path>) -> (Option<i32>
     }
 }
 
-// Bash with NVM available
 fn nvm_bash_prefix() -> String {
-    // Will source $NVM_DIR/nvm.sh or ~/.nvm/nvm.sh if present
     r#"if [ -z "$NVM_DIR" ]; then
            if [ -d "$HOME/.nvm" ]; then export NVM_DIR="$HOME/.nvm"; fi
        fi
@@ -99,7 +94,6 @@ fn expand_path(input: &str) -> std::path::PathBuf {
         s = s.replacen("/home/user", &home_dir().to_string_lossy(), 1);
     }
 
-    // NEW: map /Documents, /Downloads, etc. to $HOME/...
     s = map_root_alias_to_home(s);
 
     PathBuf::from(s)
@@ -107,18 +101,18 @@ fn expand_path(input: &str) -> std::path::PathBuf {
 
 
 
-use eframe::{egui, egui::{Color32, FontId}};
+use eframe::{egui, egui::{Color32, FontId, Rounding, Stroke, Vec2, RichText}, epaint::Rgba};
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
+use tokio::time::Instant;
 
-// ====== Ollama types ======
 #[derive(Debug, Serialize)]
 struct ChatRequest {
     model: String,
     messages: Vec<serde_json::Value>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<serde_json::Value>>, // Ollama tools JSON schema
+    tools: Option<Vec<serde_json::Value>>, 
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,7 +130,7 @@ struct ToolFunction { name: String, #[serde(default)] arguments: serde_json::Val
 #[derive(Debug, Deserialize, Clone)]
 struct ToolCall {
     #[serde(default)]
-    id: Option<String>,           // may be absent on Ollama (ok)
+    id: Option<String>,          
     function: ToolFunction,
 }
 
@@ -146,14 +140,21 @@ struct StreamMessage {
     #[serde(default)] tool_calls: Vec<ToolCall>,
 }
 
-// ====== App state ======
 struct MotherApp {
-    log: Vec<(String, String)>, // (role, text)
+    log: Vec<(String, String)>,
     buffer: String,
     sending: bool,
     tx: Sender<UiMsg>,
     rx: Receiver<UiMsg>,
-    confirm_armed: bool,
+    dark_mode: bool,
+    accent: Color32,
+
+    last_tool_log: Option<String>,
+    tool_log_time: Option<Instant>,
+    tool_log_fade_duration: Duration,
+
+    bot_fade_start_after: usize,
+    bot_fade_step: f32,         
 }
 
 #[derive(Debug)]
@@ -165,41 +166,57 @@ enum UiMsg {
 }
 
 const ENDPOINT: &str = "http://localhost:11434/api/chat";
-const MODEL: &str = "qwen3:4b"; // change if you prefer another model
+const MODEL: &str = "qwen3:4b"; 
 const SYSTEM_PROMPT: &str =
     "YOU ARE MU-TH-UR 6000 (\"MOTHER\"), NOSTROMO SHIP COMPUTER.
 WHEN YOU CALL TOOLS, YOU MUST ALWAYS FOLLOW UP WITH A NATURAL-LANGUAGE REPLY
 SUMMARIZING SUCCESS OR FAILURE BASED ON THE TOOL RESULTS. RESPOND CONCISELY, NO EMOJIS.
 DO NOT PRINT RAW JSON; SUMMARIZE IT.";
 
+
+
 impl MotherApp {
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { log: Vec::new(), buffer: String::new(), sending: false, tx, rx, confirm_armed: true }
+        Self {
+            log: Vec::new(),
+            buffer: String::new(),
+            sending: false,
+            tx,
+            rx,
+            dark_mode: true,
+            accent: Color32::from_gray(60),
+            last_tool_log: None,
+            tool_log_time: None,
+            tool_log_fade_duration: Duration::from_secs(2), // faster vanish
+
+            bot_fade_start_after: 2,   
+            bot_fade_step: 0.14,    
+        }
+
     }
 
-    fn send_current(&mut self) {
+fn send_current(&mut self) {
         if self.sending { return; }
         let input = self.buffer.trim().to_string();
         if input.is_empty() { return; }
 
         self.buffer.clear();
         self.log.push(("USER".into(), input.clone()));
-        self.log.push(("MOTHER".into(), String::new())); // placeholder line we'll stream into
+        self.log.push(("MOTHER".into(), String::new()));
         self.sending = true;
 
         let tx = self.tx.clone();
         let history = self.log.clone();
-        let armed = self.confirm_armed;
+
         tokio::spawn(async move {
-            if let Err(e) = orchestrate_turn(history, input, armed, tx.clone()).await {
+            if let Err(e) = orchestrate_turn(history, input, true, tx.clone()).await {
                 let _ = tx.send(UiMsg::Error(format!("{}", e)));
             }
         });
     }
 }
 
-// ========== TOOLING LAYER ==========
 use walkdir::WalkDir;
 
 fn safe_root() -> PathBuf {
@@ -210,7 +227,6 @@ fn safe_root() -> PathBuf {
 
 fn ensure_within_root(path: &Path) -> anyhow::Result<()> {
     let root = safe_root().canonicalize()?;
-    // Only canonicalize existing paths; otherwise, use the expanded path as-is
     let canon = if path.exists() {
         path.canonicalize()?
     } else {
@@ -299,7 +315,6 @@ fn tools_schema() -> Vec<serde_json::Value> {
                 "parameters": {"type":"object","properties":{}}
             }
         }),
-        // --- PM2 ---
         json!({
   "type":"function",
   "function":{
@@ -342,7 +357,6 @@ fn tools_schema() -> Vec<serde_json::Value> {
   }
 }),
 
-        // --- NPM ---
         json!({
   "type":"function",
   "function":{
@@ -367,7 +381,6 @@ fn tools_schema() -> Vec<serde_json::Value> {
   }
 }),
 
-        // --- NVM ---
         json!({
   "type":"function",
   "function":{
@@ -388,7 +401,6 @@ fn tools_schema() -> Vec<serde_json::Value> {
   }
 }),
 
-        // --- DELETE ---
         json!({
   "type":"function",
   "function":{
@@ -401,7 +413,6 @@ fn tools_schema() -> Vec<serde_json::Value> {
   }
 }),
 
-        // --- SAFE SHELL (read-only) ---
         json!({
   "type":"function",
   "function":{
@@ -430,7 +441,6 @@ async fn orchestrate_turn(
 
     let client = Client::builder().timeout(Duration::from_secs(600)).build()?;
 
-    // Build first-pass messages (system + history + latest user)
     let mut msgs: Vec<serde_json::Value> =
         vec![serde_json::json!({"role":"system","content": SYSTEM_PROMPT})];
 
@@ -441,7 +451,6 @@ async fn orchestrate_turn(
     }
     msgs.push(serde_json::json!({"role":"user","content": latest_user}));
 
-    // ----- FIRST PASS (stream content + collect tool calls) -----
     let req = ChatRequest {
         model: MODEL.into(),
         messages: msgs.clone(),
@@ -482,7 +491,6 @@ async fn orchestrate_turn(
                             pending_tools.extend(msg.tool_calls);
                         }
                     }
-                    // evt.done is handled by stream end
                 }
             }
             start = end + 1;
@@ -493,14 +501,12 @@ async fn orchestrate_turn(
     }
 
     if pending_tools.is_empty() {
-        // No tools needed; we already streamed the assistant text.
         let _ = tx.send(UiMsg::EndAssistant);
         return Ok(());
     }
 
-    // ----- EXECUTE TOOLS -----
     let mut tool_results: Vec<serde_json::Value> = Vec::new();
-    let mut raw_tool_results: Vec<(String, serde_json::Value)> = Vec::new(); // for fallback summary
+    let mut raw_tool_results: Vec<(String, serde_json::Value)> = Vec::new(); 
 
     for call in pending_tools.into_iter() {
         let call_id = call.id.clone();
@@ -514,25 +520,21 @@ async fn orchestrate_turn(
         raw_tool_results.push((name.clone(), result.clone()));
         let _ = tx.send(UiMsg::ToolLog(format!("TOOL RESULT ← {}", rendered)));
 
-        // Build "tool" message as Ollama expects:
         let mut m = serde_json::Map::new();
         m.insert("role".into(), serde_json::json!("tool"));
-        m.insert("content".into(), serde_json::json!(rendered)); // string is fine
+        m.insert("content".into(), serde_json::json!(rendered)); 
         if let Some(id) = call_id {
-            m.insert("tool_call_id".into(), serde_json::json!(id)); // include if present
+            m.insert("tool_call_id".into(), serde_json::json!(id)); 
         }
         m.insert("name".into(), serde_json::json!(name));
         tool_results.push(serde_json::Value::Object(m));
     }
 
-    // ----- SECOND PASS (send tool outputs and force a concise conclusion) -----
-    // Only include the pre-tool assistant text if non-empty:
     if !assistant_buffer.trim().is_empty() {
         msgs.push(serde_json::json!({"role":"assistant","content":assistant_buffer}));
     }
     msgs.extend(tool_results);
 
-    // Add a nudge so the model answers based on tool output:
     msgs.push(serde_json::json!({
         "role": "user",
         "content": "ACKNOWLEDGE THE TOOL RESULTS ABOVE AND TELL ME IF THE ACTION SUCCEEDED OR FAILED. BE BRIEF."
@@ -542,13 +544,12 @@ async fn orchestrate_turn(
         model: MODEL.into(),
         messages: msgs,
         stream: true,
-        tools: Some(tools_schema()), // keep tools enabled in case it wants a tiny follow-up call
+        tools: Some(tools_schema()), 
     };
 
     let res2 = match client.post(ENDPOINT).json(&req2).send().await {
         Ok(r) => r,
         Err(e) => {
-            // Network/HTTP error: fall back to synthesized summary
             fallback_from_tools(&tx, raw_tool_results)?;
             let _ = tx.send(UiMsg::EndAssistant);
             return Ok(());
@@ -556,7 +557,6 @@ async fn orchestrate_turn(
     };
 
     if !res2.status().is_success() {
-        // Bad status: fall back to synthesized summary
         fallback_from_tools(&tx, raw_tool_results)?;
         let _ = tx.send(UiMsg::EndAssistant);
         return Ok(());
@@ -586,8 +586,6 @@ async fn orchestrate_turn(
                                 let _ = tx.send(UiMsg::AppendAssistant(visible));
                             }
                         }
-                        // If the model tried to make another tool call here, we ignore it
-                        // (you can optionally support iterative tools; for now we conclude).
                     }
                 }
             }
@@ -598,7 +596,6 @@ async fn orchestrate_turn(
         }
     }
 
-    // Guarantee a visible response even if the model said nothing visible:
     if !got_followup_text {
         fallback_from_tools(&tx, raw_tool_results)?;
     }
@@ -725,7 +722,6 @@ async fn execute_tool(name: &str, args: serde_json::Value, armed: bool) -> serde
                 "stop" | "kill" => {
                     if !armed { return json!({"error":"Dangerous action not armed in UI"}); }
                     #[cfg(target_family="unix")] {
-                        // Attempt graceful then forceful via pkill
                         let _ = std::process::Command::new("pkill").arg(name).status();
                         let _ = std::process::Command::new("pkill").args(["-9", name]).status();
                         return json!({"ok": true});
@@ -754,7 +750,6 @@ async fn execute_tool(name: &str, args: serde_json::Value, armed: bool) -> serde
             }
             #[allow(unreachable_code)] json!({"error":"platform not supported"})
         }
-        // ---------- PM2 ----------
         "pm2_list" => {
             use serde_json::json;
             let cwd = match ensure_cwd(args.get("cwd").and_then(|v| v.as_str())) {
@@ -815,7 +810,6 @@ async fn execute_tool(name: &str, args: serde_json::Value, armed: bool) -> serde
             json!({"ok": code.unwrap_or(-1) == 0, "exit_code": code, "stdout": truncate_str(out, 8000), "stderr": truncate_str(err, 4000)})
         }
 
-        // ---------- NPM ----------
         "npm_run" => {
             use serde_json::json;
             let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("");
@@ -843,7 +837,6 @@ async fn execute_tool(name: &str, args: serde_json::Value, armed: bool) -> serde
             json!({"ok": code.unwrap_or(-1) == 0, "exit_code": code, "stdout": truncate_str(out, 8000), "stderr": truncate_str(err, 4000)})
         }
 
-        // ---------- NVM ----------
         "nvm_use" => {
             use serde_json::json;
             let ver = args.get("version").and_then(|v| v.as_str()).unwrap_or("");
@@ -866,7 +859,6 @@ async fn execute_tool(name: &str, args: serde_json::Value, armed: bool) -> serde
             json!({"ok": code.unwrap_or(-1) == 0, "output": truncate_str(out, 8000), "stderr": truncate_str(err, 2000)})
         }
 
-        // ---------- DELETE ----------
         "delete_path" => {
             use serde_json::json;
             if !armed { return json!({"error":"Dangerous action not armed in UI"}); }
@@ -885,7 +877,6 @@ async fn execute_tool(name: &str, args: serde_json::Value, armed: bool) -> serde
             }
         }
 
-        // ---------- SAFE SHELL (read-only) ----------
         "shell_exec_readonly" => {
             use serde_json::json;
             let allowed = ["ls","pwd","whoami","uptime","df","free","ps","uname","date"];
@@ -954,6 +945,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 700.0])
+            .with_min_inner_size([320.0, 220.0])     // NEW: very small is OK
+            .with_resizable(true)
             .with_title("MU-TH-UR 6000 — Local Console".to_owned()),
         ..Default::default()
     };
@@ -964,155 +957,226 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| Box::new(MotherApp::new(cc))),
     )
 }
+
 impl eframe::App for MotherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // ===== THEME (single block) =====
-        let green = Color32::from_rgb(140, 255, 200);
+
         let mut style = (*ctx.style()).clone();
+        let mut v = egui::Visuals::light();
 
-        style.visuals.panel_fill = Color32::BLACK;
-        style.visuals.override_text_color = Some(green);
-        style.visuals.widgets.noninteractive.fg_stroke.color = green;
-        style.visuals.widgets.inactive.fg_stroke.color       = green;
-        style.visuals.widgets.hovered.fg_stroke.color        = green;
-        style.visuals.widgets.active.fg_stroke.color         = green;
-        style.visuals.extreme_bg_color = Color32::BLACK;
-        style.visuals.code_bg_color    = Color32::BLACK;
+        // soft gray ChatGPT-ish palette
+        let bg  = Color32::from_rgb(245, 245, 247); // page
+        let wnd = Color32::from_rgb(250, 250, 251); // bars/panels
+        let sel = Color32::from_rgba_unmultiplied(0, 0, 0, 32);
 
-        // Hide egui caret (we draw our own blinking block)
-        style.visuals.text_cursor = egui::Stroke::new(0.0, Color32::TRANSPARENT);
+        v.window_rounding = 16.0.into();
+        v.menu_rounding   = 12.0.into();
+        v.window_shadow   = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 4.0),
+            blur: 16.0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 28),
+            ..Default::default()
+        };
+        v.panel_fill        = bg;
+        v.window_fill       = wnd;
+        v.selection.bg_fill = sel;
 
-        style.text_styles = [
-            (egui::TextStyle::Body,      FontId::monospace(16.0)),
-            (egui::TextStyle::Heading,   FontId::monospace(18.0)),
-            (egui::TextStyle::Monospace, FontId::monospace(16.0)),
-            (egui::TextStyle::Small,     FontId::monospace(12.0)),
-            (egui::TextStyle::Button,    FontId::monospace(16.0)),
-        ].into();
+        // hairline strokes
+        let hair = Color32::from_rgba_unmultiplied(0, 0, 0, 18);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, hair);
+        v.widgets.inactive.bg_stroke       = Stroke::new(1.0, hair);
+        v.widgets.hovered.bg_stroke        = Stroke::new(1.0, hair);
+        v.widgets.active.bg_stroke         = Stroke::new(1.0, hair);
 
+        style.visuals = v;
         ctx.set_style(style);
 
-        // ===== RIGHT SIDEBAR: tool log =====
-        egui::SidePanel::right("tool_side")
-            .resizable(true)
-            .default_width(280.0)
-            .frame(egui::Frame::none().fill(Color32::BLACK))
+        // ==== Responsive breakpoint
+        let screen_w = ctx.input(|i| i.screen_rect.size().x);
+        let narrow = screen_w < 720.0;
+
+        // ==== Top toolbar
+        egui::TopBottomPanel::top("top_toolbar")
+            .frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill))
             .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("LOG")
-                        .small()
-                        .monospace()
-                        .color(Color32::from_rgb(90, 180, 150))
-                );
-                ui.separator();
-                egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-                    for (role, text) in &self.log {
-                        if role == "TOOL" {
-                            ui.label(
-                                egui::RichText::new(text)
-                                    .small()
-                                    .monospace()
-                                    .color(Color32::from_rgb(90, 180, 150))
-                            );
-                            ui.add_space(2.0);
-                        }
-                    }
+                ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        let title = format!("MU-TH-UR 6000  •  {}", MODEL);
+                        ui.label(
+                            RichText::new(title)
+                                .strong()
+                                .size(18.0)
+                        );
+                        ui.add_space(8.0);
+                    });
                 });
             });
 
-        // ===== CENTER: upward-scrolling chat (last 5 lines) + centered input =====
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::BLACK))
+
+        // ==== Status bar (bottom)
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill))
             .show(ctx, |ui| {
-                // --- collect last 5 visible chat lines (USER/MOTHER only) into OWNED STRINGS ---
-                let mut texts: Vec<String> = self
-                    .log
-                    .iter()
-                    .filter(|(r, _)| r == "USER" || r == "MOTHER")
-                    .map(|(_, t)| t.clone())
-                    .collect();
+                ui.horizontal(|ui| {
+                    let status = if self.sending { "Streaming…" } else { "Idle" };
+                    ui.small(format!("{status}  •  {}", ENDPOINT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.small("© Nostromo Systems");
+                    });
+                });
+            });
 
-                let keep = texts.len().saturating_sub(5);
-                let recent_texts: Vec<String> = texts.drain(keep..).collect(); // now fully owned, no borrow of self.log
+        // ==== Tool log as sidebar (wide) or drawer (narrow)
+        if let (Some(ref log_text), Some(start)) = (&self.last_tool_log, self.tool_log_time) {
+            let elapsed = start.elapsed();
+            if elapsed < self.tool_log_fade_duration {
+                let t = (elapsed.as_secs_f32() / self.tool_log_fade_duration.as_secs_f32()).clamp(0.0, 1.0);
+                // Ease-out: fast at first, slow at end
+                let ease = 1.0 - (1.0 - t) * (1.0 - t);
+                let alpha = ((1.0 - ease) * 255.0) as u8;
 
-                // --- sizing for vertical centering of the whole block (chat + input) ---
-                let line_h = ui.fonts(|f| {
-                    f.layout_no_wrap("█".to_owned(), FontId::monospace(18.0), Color32::WHITE)
-                        .size()
-                        .y
-                }) + 4.0;
+                // Slide from just offscreen left to a bit inside
+                let slide_px = 260.0 * ease; // 0 → 260
+                let screen_rect = ctx.screen_rect();
+                let pos = egui::pos2(-220.0 + slide_px, screen_rect.bottom() - 80.0);
 
-                let chat_h  = (recent_texts.len() as f32) * line_h;
-                let input_h = 28.0;
-                let block_h = chat_h + 8.0 + input_h;
-                let avail_h = ui.available_height();
-                let top_pad = ((avail_h - block_h).max(0.0)) * 0.5;
-                ui.add_space(top_pad);
 
-                // --- bottom-up column: input stays fixed; new messages appear above it ---
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    // INPUT (frameless, no border)
-                    let prompt_w = (ui.available_width() * 0.6).clamp(260.0, 720.0);
+            } else {
+                self.last_tool_log = None;
+                self.tool_log_time = None;
+            }
+        }
+        // ---- compute bottom-panel height so its TOP sits a bit below center
+        let screen   = ctx.screen_rect();
+        let center_y = screen.height() * 0.5;
+        let offset   = screen.height() * 0.08;         // “a little bit” below center
+        let input_top_y = center_y + offset;
+        let io_panel_h = (screen.height() - input_top_y + 24.0).max(140.0);
 
-                    let te = egui::TextEdit::singleline(&mut self.buffer)
-                        .font(FontId::monospace(18.0))
-                        .frame(false);
+        // ---- BOTTOM panel: input + logs (reserves layout space; messages never overlap)
+        egui::TopBottomPanel::bottom("io_panel")
+            .exact_height(io_panel_h)
+            .frame(egui::Frame::none().fill(wnd))
+            .show(ctx, |ui| {
+                let width = (ui.available_width().min(820.0)).max(320.0);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.set_max_width(width);
 
-                    let resp = ui.add_sized([prompt_w, input_h], te);
+                    // INPUT: borderless, Enter-to-send
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.buffer)
+                            .hint_text("Message Mother…")
+                            .font(FontId::proportional(16.0))
+                            .desired_width(f32::INFINITY)
+                            .frame(false)
+                    );
 
-                    // focus so you can type
-                    resp.request_focus();
+                    // underline
+                    let rect = resp.rect;
+                    let y = rect.bottom() + 4.0;
+                    ui.painter().line_segment(
+                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 48)),
+                    );
 
-                    // Enter sends; Esc clears
-                    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.send_current(); // OK now (no active immutable borrow of self)
+                    // Enter sends; no button
+                    let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if enter && !self.sending && !self.buffer.trim().is_empty() {
+                        self.send_current();
                     }
-                    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        self.buffer.clear();
-                    }
+                    if self.buffer.is_empty() { resp.request_focus(); }
 
-                    // blinking block cursor…
-                    let t = ui.input(|i| i.time);
-                    let blink_on = (t * 1.5).fract() < 0.5;
-                    if blink_on && resp.has_focus() {
-                        let galley = ui.fonts(|f| {
-                            f.layout_no_wrap(self.buffer.clone(), FontId::monospace(18.0), Color32::TRANSPARENT)
-                        });
-                        let left_pad = 2.0;
-                        let top_pad  = (resp.rect.height() - galley.size().y).max(0.0) * 0.5;
-                        let text_origin = resp.rect.min + egui::vec2(left_pad, top_pad);
-                        let cursor_pos  = text_origin + egui::vec2(galley.size().x, 0.0);
-                        let rect = egui::Rect::from_min_size(cursor_pos, egui::vec2(8.0, galley.size().y));
-                        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(140, 255, 200));
+                    ui.add_space(10.0);
+
+                    // LOGS: single-line under input
+                    if let Some(ref t) = self.last_tool_log {
+                        ui.label(
+                            RichText::new(t)
+                                .monospace()
+                                .size(11.0)
+                                .color(Color32::from_rgba_unmultiplied(0,0,0,120))
+                        );
+                    } else {
+                        ui.add_space(1.0);
                     }
-                    ctx.request_repaint_after(std::time::Duration::from_millis(400));
 
                     ui.add_space(8.0);
-
-                    // CHAT: newest first, stacks upward
-                    for text in recent_texts.iter().rev() {
-                        ui.label(egui::RichText::new(text).monospace());
-                        ui.add_space(4.0);
-                    }
                 });
-
-                // bottom padding to complete centering
-                let used_h = top_pad + block_h;
-                if avail_h > used_h {
-                    ui.add_space(avail_h - used_h);
-                }
             });
 
-        // ===== ASYNC UPDATES (robust) =====
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill))
+            .show(ctx, |ui| {
+                let screen_w = ui.available_width();
+                let col_w = screen_w.min(820.0).max(320.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add_space(10.0);
+
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                            ui.set_max_width(col_w);
+
+                            let msgs: Vec<_> = self.log.iter()
+                                .filter(|(r,_)| r == "USER" || r == "MOTHER")
+                                .collect();
+
+                            let newest_keep = self.bot_fade_start_after;
+                            let step = self.bot_fade_step;              
+                            let total = msgs.len();
+
+                            for (i, (role, text)) in msgs.iter().enumerate() {
+                                let age_from_bottom = (total - 1).saturating_sub(i);
+                                let fade_idx = age_from_bottom.saturating_sub(newest_keep);
+                                let alpha_f = (1.0 - fade_idx as f32 * step).clamp(0.20, 1.0);
+                                let a = (alpha_f * 255.0) as u8;
+
+                                let is_mother = *role == "MOTHER";
+                                let name = if is_mother { "Mother" } else { "You" };
+
+                                let (r,g,b) = if is_mother {
+                                    (self.accent.r(), self.accent.g(), self.accent.b())
+                                } else {
+                                    let c = ui.visuals().strong_text_color();
+                                    (c.r(), c.g(), c.b())
+                                };
+
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(name)
+                                        .strong()
+                                        .color(Color32::from_rgba_unmultiplied(r,g,b,a))
+                                        .size(13.0)
+                                );
+                                ui.add_space(2.0);
+
+                                let body = RichText::new(text)
+                                    .monospace()
+                                    .size(15.0)
+                                    .color(Color32::from_rgba_unmultiplied(
+                                        ui.visuals().text_color().r(),
+                                        ui.visuals().text_color().g(),
+                                        ui.visuals().text_color().b(),
+                                        a,
+                                    ));
+                                ui.add(egui::Label::new(body).wrap(true));
+
+                                ui.add_space(14.0);
+                            }
+                        });
+                    });
+            });
+
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 UiMsg::AppendAssistant(chunk) => {
-                    // append to the most recent "MOTHER" entry (scan from end)
                     if let Some(idx) = self.log.iter().rposition(|(role, _)| role == "MOTHER") {
                         self.log[idx].1.push_str(&chunk);
                     } else {
-                        // if somehow missing, create one so text never disappears
                         self.log.push(("MOTHER".into(), chunk));
                     }
                 }
@@ -1124,15 +1188,12 @@ impl eframe::App for MotherApp {
                     self.log.push(("ERROR".into(), e));
                 }
                 UiMsg::ToolLog(t) => {
-                    // keep tool logs; they won’t break chat now
-                    self.log.push(("TOOL".into(), t));
+                    self.last_tool_log = Some(t);
+                    self.tool_log_time = Some(Instant::now());
                 }
             }
         }
 
-
-
-        // gentle refresh while streaming
         if self.sending {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
