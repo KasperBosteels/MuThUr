@@ -154,7 +154,12 @@ struct MotherApp {
     tool_log_fade_duration: Duration,
 
     bot_fade_start_after: usize,
-    bot_fade_step: f32,         
+    bot_fade_step: f32,
+
+    // Ollama connectivity
+    ollama_checked: bool,
+    ollama_online: bool,
+    ollama_check_in_flight: bool,
 }
 
 #[derive(Debug)]
@@ -163,6 +168,7 @@ enum UiMsg {
     EndAssistant,
     Error(String),
     ToolLog(String),
+    OllamaStatus(bool),
 }
 
 const ENDPOINT: &str = "http://localhost:11434/api/chat";
@@ -190,10 +196,30 @@ impl MotherApp {
             tool_log_time: None,
             tool_log_fade_duration: Duration::from_secs(2), // faster vanish
 
-            bot_fade_start_after: 2,   
-            bot_fade_step: 0.14,    
+            bot_fade_start_after: 2,
+            bot_fade_step: 0.14,
+            ollama_checked: false,
+            ollama_online: true,
+            ollama_check_in_flight: false,
         }
 
+    }
+
+    fn spawn_ollama_check(&mut self) {
+        if self.ollama_check_in_flight { return; }
+        self.ollama_check_in_flight = true;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let url = "http://localhost:11434/api/tags";
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build();
+            let ok = match client {
+                Ok(c) => matches!(c.get(url).send().await, Ok(r) if r.status().is_success()),
+                Err(_) => false,
+            };
+            let _ = tx.send(UiMsg::OllamaStatus(ok));
+        });
     }
 
 fn send_current(&mut self) {
@@ -202,9 +228,13 @@ fn send_current(&mut self) {
         if input.is_empty() { return; }
 
         self.buffer.clear();
+        let is_first = !self.ollama_checked && self.log.iter().all(|(r,_)| r != "USER");
         self.log.push(("USER".into(), input.clone()));
         self.log.push(("MOTHER".into(), String::new()));
         self.sending = true;
+        if is_first {
+            self.spawn_ollama_check();
+        }
 
         let tx = self.tx.clone();
         let history = self.log.clone();
@@ -962,34 +992,90 @@ impl eframe::App for MotherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
         let mut style = (*ctx.style()).clone();
-        let mut v = egui::Visuals::light();
+        let mut v = egui::Visuals::dark();
 
-        // soft gray ChatGPT-ish palette
-        let bg  = Color32::from_rgb(245, 245, 247); // page
-        let wnd = Color32::from_rgb(250, 250, 251); // bars/panels
-        let sel = Color32::from_rgba_unmultiplied(0, 0, 0, 32);
+        // Pixel-art B/W palette (matches reference mockup)
+        let bg  = Color32::from_rgb(20, 20, 22);   // near-black page
+        let wnd = Color32::from_rgb(28, 28, 30);   // panels
+        let fg  = Color32::from_rgb(235, 235, 235);
+        let sel = Color32::from_rgba_unmultiplied(255, 255, 255, 40);
 
-        v.window_rounding = 16.0.into();
-        v.menu_rounding   = 12.0.into();
-        v.window_shadow   = egui::epaint::Shadow {
-            offset: egui::vec2(0.0, 4.0),
-            blur: 16.0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 28),
-            ..Default::default()
-        };
+        // Sharp, blocky corners (no rounding = pixel-art feel)
+        v.window_rounding = Rounding::ZERO;
+        v.menu_rounding   = Rounding::ZERO;
+        v.widgets.noninteractive.rounding = Rounding::ZERO;
+        v.widgets.inactive.rounding       = Rounding::ZERO;
+        v.widgets.hovered.rounding        = Rounding::ZERO;
+        v.widgets.active.rounding         = Rounding::ZERO;
+        v.widgets.open.rounding           = Rounding::ZERO;
+
+        v.window_shadow = egui::epaint::Shadow::NONE;
+        v.popup_shadow  = egui::epaint::Shadow::NONE;
+
         v.panel_fill        = bg;
         v.window_fill       = wnd;
+        v.extreme_bg_color  = bg;
+        v.faint_bg_color    = wnd;
         v.selection.bg_fill = sel;
+        v.override_text_color = Some(fg);
 
-        // hairline strokes
-        let hair = Color32::from_rgba_unmultiplied(0, 0, 0, 18);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, hair);
-        v.widgets.inactive.bg_stroke       = Stroke::new(1.0, hair);
-        v.widgets.hovered.bg_stroke        = Stroke::new(1.0, hair);
-        v.widgets.active.bg_stroke         = Stroke::new(1.0, hair);
+        // Chunky 2px "pixel" strokes
+        let edge = Color32::from_rgb(230, 230, 230);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(2.0, edge);
+        v.widgets.inactive.bg_stroke       = Stroke::new(2.0, edge);
+        v.widgets.hovered.bg_stroke        = Stroke::new(2.0, Color32::WHITE);
+        v.widgets.active.bg_stroke         = Stroke::new(2.0, Color32::WHITE);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, fg);
+        v.widgets.inactive.fg_stroke       = Stroke::new(1.0, fg);
+        v.widgets.hovered.fg_stroke        = Stroke::new(1.0, Color32::WHITE);
+        v.widgets.active.fg_stroke         = Stroke::new(1.0, Color32::WHITE);
 
         style.visuals = v;
+
+        // Force monospace everywhere for the pixel-font look
+        use egui::{TextStyle, FontFamily};
+        style.text_styles.insert(TextStyle::Heading, FontId::new(22.0, FontFamily::Monospace));
+        style.text_styles.insert(TextStyle::Body,    FontId::new(15.0, FontFamily::Monospace));
+        style.text_styles.insert(TextStyle::Button,  FontId::new(15.0, FontFamily::Monospace));
+        style.text_styles.insert(TextStyle::Small,   FontId::new(11.0, FontFamily::Monospace));
+        style.text_styles.insert(TextStyle::Monospace, FontId::new(15.0, FontFamily::Monospace));
+
         ctx.set_style(style);
+
+        // Warning banner when Ollama/LLM is unreachable (after first message check)
+        if self.ollama_checked && !self.ollama_online {
+            egui::TopBottomPanel::top("ollama_warning")
+                .frame(egui::Frame::none()
+                    .fill(Color32::from_rgb(60, 20, 20))
+                    .stroke(Stroke::new(2.0, Color32::from_rgb(255, 80, 80)))
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("[!] NO AI CONNECTION")
+                                .strong()
+                                .monospace()
+                                .color(Color32::from_rgb(255, 200, 200))
+                                .size(14.0),
+                        );
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "Cannot reach Ollama at {}. Start it with `ollama serve`.",
+                                ENDPOINT
+                            ))
+                            .monospace()
+                            .color(Color32::from_rgb(255, 220, 220))
+                            .size(12.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(RichText::new("RETRY").monospace()).clicked() {
+                                self.spawn_ollama_check();
+                            }
+                        });
+                    });
+                });
+        }
 
         // ==== Responsive breakpoint
         let screen_w = ctx.input(|i| i.screen_rect.size().x);
@@ -1190,6 +1276,11 @@ impl eframe::App for MotherApp {
                 UiMsg::ToolLog(t) => {
                     self.last_tool_log = Some(t);
                     self.tool_log_time = Some(Instant::now());
+                }
+                UiMsg::OllamaStatus(ok) => {
+                    self.ollama_checked = true;
+                    self.ollama_online = ok;
+                    self.ollama_check_in_flight = false;
                 }
             }
         }

@@ -1,0 +1,21 @@
+services:
+  muthur:
+    build: .
+    image: muthur:latest
+    container_name: muthur
+    # Use host networking so the app can reach Ollama on localhost:11434
+    network_mode: host
+    environment:
+      - DISPLAY=${DISPLAY}
+      - XDG_RUNTIME_DIR=/tmp
+      # Point to host Ollama explicitly if you don't use host networking:
+      # - OLLAMA_HOST=http://host.docker.internal:11434
+    volumes:
+      # X11 socket for GUI
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      # Wayland (optional)
+      - ${XDG_RUNTIME_DIR:-/tmp}:/tmp
+    # Before first run on Linux, allow local docker to talk to your X server:
+    #   xhost +local:docker
+    stdin_open: true
+    tty: true
