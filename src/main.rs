@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 use walkdir::WalkDir;
 use std::sync::mpsc::{self, Sender, Receiver};
 use std::time::Duration;
@@ -186,8 +187,25 @@ enum UiMsg {
     OllamaStatus(bool),
 }
 
-const ENDPOINT: &str = "http://localhost:11434/api/chat";
-const MODEL: &str = "qwen3:4b"; 
+const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
+const DEFAULT_MODEL: &str = "qwen3:4b";
+
+/// Base URL of the Ollama server. Override with MUTHUR_OLLAMA_URL (e.g. http://<tailscale-ip-of-server>:11434).
+fn ollama_base() -> String {
+    std::env::var("MUTHUR_OLLAMA_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_string())
+}
+fn endpoint() -> String { format!("{}/api/chat", ollama_base()) }
+/// Model name. Override with MUTHUR_MODEL.
+fn model() -> String {
+    std::env::var("MUTHUR_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+}
 const SYSTEM_PROMPT: &str =
     "YOU ARE MU-TH-UR 6000 (\"MOTHER\"), NOSTROMO SHIP COMPUTER.
 WHEN YOU CALL TOOLS, YOU MUST ALWAYS FOLLOW UP WITH A NATURAL-LANGUAGE REPLY
@@ -240,12 +258,12 @@ impl MotherApp {
         self.ollama_check_in_flight = true;
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let url = "http://localhost:11434/api/tags";
+            let url = format!("{}/api/tags", ollama_base());
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(2))
                 .build();
             let ok = match client {
-                Ok(c) => matches!(c.get(url).send().await, Ok(r) if r.status().is_success()),
+                Ok(c) => matches!(c.get(&url).send().await, Ok(r) if r.status().is_success()),
                 Err(_) => false,
             };
             let _ = tx.send(UiMsg::OllamaStatus(ok));
@@ -511,12 +529,12 @@ async fn orchestrate_turn(
     msgs.push(serde_json::json!({"role":"user","content": latest_user}));
 
     let req = ChatRequest {
-        model: MODEL.into(),
+        model: model(),
         messages: msgs.clone(),
         stream: true,
         tools: Some(tools_schema()),
     };
-    let res = client.post(ENDPOINT).json(&req).send().await?;
+    let res = client.post(endpoint()).json(&req).send().await?;
     if !res.status().is_success() {
         anyhow::bail!("HTTP {} from Ollama", res.status());
     }
@@ -600,13 +618,13 @@ async fn orchestrate_turn(
     }));
 
     let req2 = ChatRequest {
-        model: MODEL.into(),
+        model: model(),
         messages: msgs,
         stream: true,
         tools: Some(tools_schema()), 
     };
 
-    let res2 = match client.post(ENDPOINT).json(&req2).send().await {
+    let res2 = match client.post(endpoint()).json(&req2).send().await {
         Ok(r) => r,
         Err(e) => {
             fallback_from_tools(&tx, raw_tool_results)?;
@@ -804,7 +822,7 @@ async fn execute_tool(name: &str, args: serde_json::Value, armed: bool) -> serde
                 return json!({"attempt": true, "status": status_code});
             }
             #[cfg(target_family="windows")] {
-                let status = std::process::Command::new("shutdown").args(["/r","/t","5"]).status().map(|s| s.code());
+                let status = std::process::Command::new("shutdown").args(["/r","/t","5"]).status().map(|s| s.code()).unwrap_or(None);
                 return json!({"attempt": true, "status": status});
             }
             #[allow(unreachable_code)] json!({"error":"platform not supported"})
@@ -1498,7 +1516,7 @@ impl eframe::App for MotherApp {
             "".into(),
             "MEMORY CHECK .......................... OK".into(),
             "NAVIGATION SUBSYSTEMS ................. OK".into(),
-            format!("COGNITIVE CORE [{}] ........ {}", MODEL.to_uppercase(), link),
+            format!("COGNITIVE CORE [{}] ........ {}", model().to_uppercase(), link),
             "".into(),
             "READY FOR INQUIRY".into(),
         ];
@@ -1593,7 +1611,7 @@ impl eframe::App for MotherApp {
         }
         if boot_done && self.ollama_checked && !self.ollama_online {
             lines.push(Line { text: String::new(), level: LV_DIM, alert: false, cursor: false });
-            for l in wrap("[!] NO AI CONNECTION. OLLAMA UNREACHABLE AT LOCALHOST:11434. START IT AND PRESS F5.", body_cols) {
+            for l in wrap(&format!("[!] NO AI CONNECTION. OLLAMA UNREACHABLE AT {}. START IT AND PRESS F5.", ollama_base().to_uppercase()), body_cols) {
                 lines.push(Line { text: l, level: LV_BRIGHT, alert: true, cursor: false });
             }
         }

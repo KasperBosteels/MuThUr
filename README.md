@@ -10,7 +10,7 @@ Written in Rust with `eframe`/`egui` and a custom OpenGL shader.
 ## Requirements
 
 - Rust 1.100+ (edition 2024)
-- A running Ollama (`ollama serve`) on `localhost:11434`
+- A running Ollama (`ollama serve`), by default on `localhost:11434` (see Configuration)
 - The model set in `MODEL` in `src/main.rs` (default `qwen3:4b`): `ollama pull qwen3:4b`
 - OpenGL 3.3+ (the CRT effect is a GLSL 330 shader)
 
@@ -68,8 +68,33 @@ untested with the current CRT shader; a native `cargo run --release` is the supp
 
 ## Configuration
 
-Constants at the top of `src/main.rs`:
+Environment variables (both optional):
 
-- `ENDPOINT` - Ollama chat URL
-- `MODEL` - model name
-- `SYSTEM_PROMPT` - Mother's persona and tool-use instructions
+- `MUTHUR_OLLAMA_URL` - Ollama base URL, default `http://localhost:11434`
+  (e.g. `http://<tailscale-ip-of-server>:11434` to use a server over Tailscale)
+- `MUTHUR_MODEL` - model name, default `qwen3:4b`
+
+`SYSTEM_PROMPT` (Mother's persona and tool-use instructions) is a constant at the top of `src/main.rs`.
+
+## Install as an app (Linux)
+
+```sh
+cargo build --release
+install -m755 target/release/MuThUr ~/.local/bin/muthur
+```
+
+then add a `.desktop` entry that runs `~/.local/bin/muthur` (see `muthur.ico` for an icon).
+
+## Windows build
+
+Cross-compiled from Linux with Docker (no Windows toolchain needed):
+
+```sh
+docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target-win rust:1-bookworm bash -c \
+  'apt-get update -qq && apt-get install -y -qq gcc-mingw-w64-x86-64 && \
+   rustup target add x86_64-pc-windows-gnu && cargo build --release --target x86_64-pc-windows-gnu'
+```
+
+The result is `target-win/x86_64-pc-windows-gnu/release/MuThUr.exe` (GUI app, no console window).
+Ship it with a `MuThUr.bat` that sets `MUTHUR_OLLAMA_URL` / `MUTHUR_MODEL` and starts the exe.
+The shell/file tools are Linux-oriented, so only some of them work on Windows.
