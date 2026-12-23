@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.6
 # ---------- Build stage ----------
-FROM rust:1.82-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 # System deps needed to compile eframe/egui (winit, glutin, wayland/x11, fontconfig, openssl, etc.)
 RUN apt-get update && apt-get install -y --no-install-recommends \
